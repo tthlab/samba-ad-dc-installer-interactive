@@ -829,6 +829,3 @@ main() {
 
 main
 ```[cite: 3]
-
-### Gyors ellenőrzés futtatás előtt
-Futtasd le a `bash -n samba_ad_dci_install_interactive.sh` parancsot a szintaxis ellenőrzésére, majd indítsd el `sudo bash samba_ad_dci_install_interactive.sh` módon[cite: 3]. Szeretnéd, hogy a végén egy összegző ellenőrző parancsot is kiírjon a script a `samba-tool`, `host` és `chronyc` parancsokhoz?
