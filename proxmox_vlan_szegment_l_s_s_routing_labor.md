@@ -1,5 +1,5 @@
 # Proxmox VM-ek izolálása külön VLAN-ra és elérése a `192.168.16.0/24` hálózatból
-
+# Teszt
 > **Rövid válasz:** Igen, abszolút lehetséges — és pontosan így érdemes gyakorolni, labort építeni vagy élesben szegmentálni. A kulcs, hogy **a VLAN (L2) és az IP-alhálózat (L3) két külön fogalom**, a két tartomány közötti kommunikációhoz pedig **routerre / L3 gateway-re** lesz szükség.
 
 ---
