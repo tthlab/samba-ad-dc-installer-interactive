@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+# ==============================================================================
+# Szkript neve : script_nev.sh
+# Leírás       : Rövid, egyértelmű összefoglaló a szkript céljáról.
+# Szerző       : Név <email@example.com>
+# Verzió       : 1.0.0
+# Létrehozva    : 2026-12-24
+# Követelmények: bash 4+, curl, jq
+# Használat    : ./script_nev.sh [-h|--help] [-v|--verbose] [argumentumok]
+# ==============================================================================
 set -Eeuo pipefail
 
 if [[ -r /etc/os-release ]]; then
