@@ -1,15 +1,59 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Debian 13 Samba AD DC interaktív telepítő (Chrony + Reverse DNS + nftables)
-# Script neve : samba_ad_dci_install_interactive.sh
-# Használat   : sudo bash samba_ad_dci_install_interactive.sh [--yes] [--from N]
-# Naplók     : /var/log/samba-ad-interactive/
+# Script neve : samba_ad_dc_install_interactive.sh
+# Verzió      : 1.2.0
+#
+# MIRE JÓ
+#   Egy Debian 13 szerveren felépíti a Samba Active Directory tartományvezérlőt
+#   (DC): hálózat és hosztnév, Samba AD provisioning, Chrony időszinkron,
+#   fordított DNS zóna és PTR/SRV rekordok, nftables tűzfal, végső ellenőrzés.
+#   Lépésenként kérdez rá, minden lépés idempotens (újrafuttatható).
+#
+# HASZNÁLAT
+#   sudo bash samba_ad_dc_install_interactive.sh              # interaktív
+#   sudo bash samba_ad_dc_install_interactive.sh --yes        # nem-interaktív
+#   sudo bash samba_ad_dc_install_interactive.sh --from 4     # 4. fázistól
+#   sudo bash samba_ad_dc_install_interactive.sh --help
+#
+#   Kapcsolók: -y/--yes, --from N (1-8), -h/--help
+#   A 0. fázis (előfeltételek) mindig lefut.
+#
+# KONFIGURÁCIÓ
+#   Alapértékek felülírhatók a /etc/samba-ad-setup.conf fájlban (vagy a
+#   CONFIG_FILE környezeti változóval). A mentés beállításai (BACKUP_DIR,
+#   BACKUP_KEEP_DAYS, BACKUP_TIMER) is felülírhatók ott. A fájl root tulajdonú, csak root írhatja
+#   (600 vagy 644 jogosultság), mert a script shellként betölti.
+#   AD_ADMIN_PASS helyett biztonságosabb az AD_ADMIN_PASS_FILE (600-as fájl)
+#   vagy a /root/adpass fájl, ahonnan automatikusan olvassa a jelszót.
+#
+# NAPLÓK
+#   /var/log/samba-ad-interactive/<időbélyeg>.log  (jogosultság: 600)
+#   A jelszó nem kerül a naplóba.
+#
+# VERZIÓTÖRTÉNET
+#   1.2.0  Új 8. fázis: rendszeres mentés (samba-tool domain backup online),
+#          systemd timer, SHA-256 összeg, megőrzési idő alapú törlés.
+#   1.1.0  A jelszó nem kerül naplóba, és a run() már csak a leírást logolja;
+#          a provisioning jelszava környezeti változón adódik át (a samba-tool
+#          --adminpass kapcsolója viszont marad, lásd a 4. fázist); pipefail az
+#          alshellben is; kinit külön függvényben, a Kerberos-t használó fázisok
+#          előtt (a --from miatti hiányzó jegy javítva); konfig-fájl
+#          jogosultság-ellenőrzés; fájl átnevezve (dci -> dc).
+#   1.0.0  Eredeti változat (gemini_samba_ad_dc_install_interactive.sh).
 # ==============================================================================
 set -Eeuo pipefail
 
+SCRIPT_VERSION="1.2.0"
 LOG_DIR="/var/log/samba-ad-interactive"
 CONFIG_FILE="${CONFIG_FILE:-/etc/samba-ad-setup.conf}"
 if [ -r "$CONFIG_FILE" ]; then
+  # A konfig shellként fut root-ként: csak root tulajdonú, nem írható mások számára.
+  if [ "$(stat -c '%u %A' "$CONFIG_FILE")" != "0 -rw-------" ] && \
+     [ "$(stat -c '%u %A' "$CONFIG_FILE")" != "0 -rw-r--r--" ]; then
+    echo "Nem biztonságos konfig jogosultság: $CONFIG_FILE (root:600 vagy 644 kell)" >&2
+    exit 1
+  fi
   # shellcheck disable=SC1090
   . "$CONFIG_FILE"
 fi
@@ -28,6 +72,9 @@ fi
 : "${ALLOW_NET_CHANGE:=0}"
 : "${AD_ADMIN_PASS:=}"
 : "${AD_ADMIN_PASS_FILE:=}"
+: "${BACKUP_DIR:=/var/backups/samba-ad}"
+: "${BACKUP_KEEP_DAYS:=14}"
+: "${BACKUP_TIMER:=*-*-* 02:30:00}"
 
 if ! declare -p NTP_POOLS >/dev/null 2>&1; then
   NTP_POOLS=("0.hu.pool.ntp.org" "1.hu.pool.ntp.org" "time.cloudflare.com")
@@ -35,7 +82,7 @@ fi
 
 AUTO=false
 FROM=1
-TOTAL=7
+TOTAL=8
 CURRENT_STEP="INIT"
 RESULTS=()
 
@@ -51,11 +98,11 @@ export KRB5CCNAME
 
 usage() {
   cat <<'EOF'
-Használat: sudo bash samba_ad_dci_install_interactive.sh [OPCIÓK]
+Használat: sudo bash samba_ad_dc_install_interactive.sh [OPCIÓK]
 
 Kapcsolók:
   -y, --yes    Nem-interaktív fázis-megerősítés (a paramétereket így is ellenőrzi)
-  --from N     Kezdés az N. fázistól (1-7; a 0. előfeltétel mindig lefut)
+  --from N     Kezdés az N. fázistól (1-8; a 0. előfeltétel mindig lefut)
   -h, --help   Súgó megjelenítése
 EOF
 }
@@ -64,7 +111,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -y|--yes) AUTO=true ;;
     --from)
-      [[ "${2:-}" =~ ^[1-7]$ ]] || { echo "--from: 1-7" >&2; exit 2; }
+      [[ "${2:-}" =~ ^[1-8]$ ]] || { echo "--from: 1-8" >&2; exit 2; }
       FROM="$2"; shift
       ;;
     -h|--help) usage; exit 0 ;;
@@ -110,7 +157,8 @@ trap cleanup EXIT
 run() {
   local desc="$1" start=$SECONDS rc=0
   shift
-  log RUN "$desc :: $*"
+  # Csak a leírás kerül a naplóba, az argumentumok (pl. jelszó) nem.
+  log RUN "$desc"
   printf '  … %s\r' "$desc"
   "$@" >> "$LOG" 2>&1 </dev/null || rc=$?
   printf '\033[2K'
@@ -384,7 +432,7 @@ apply_nftables_config() {
   nft_tmp=$(mktemp /tmp/nftables.XXXXXX)
   cat > "$nft_tmp" <<EOF
 #!/usr/sbin/nft -f
-# Generálta: samba_ad_dci_install_interactive.sh
+# Generálta: samba_ad_dc_install_interactive.sh
 flush ruleset
 
 table inet filter {
@@ -496,7 +544,7 @@ phase_1() {
   mkdir -p /etc/systemd/network
   backup_once "/etc/systemd/network/10-${IFACE}.network"
   cat > "/etc/systemd/network/10-${IFACE}.network" <<EOF
-# Generálta: samba_ad_dci_install_interactive.sh
+# Generálta: samba_ad_dc_install_interactive.sh
 [Match]
 Name=${IFACE}
 
@@ -617,9 +665,14 @@ phase_4() {
     backup_once /etc/krb5.conf
     rm -f /etc/samba/smb.conf /etc/krb5.conf
 
+    # A jelszó környezeti változóként adódik át (nem argumentumként, nem logolva).
+    # Megjegyzés: a samba-tool --adminpass kapcsolója a provisioning idejére
+    # látszik a process-listában; egyfelhasználós, zárt adminisztrátori gépen
+    # ez elfogadható kockázat.
+    export SAMBA_ADMIN_PASS="$AD_ADMIN_PASS" REALM_UPPER NETBIOS_UPPER
     run "samba-tool domain provision ($REALM_UPPER)" \
-      env SAMBA_ADMIN_PASS="$AD_ADMIN_PASS" REALM_UPPER="$REALM_UPPER" NETBIOS_UPPER="$NETBIOS_UPPER" \
-      bash -c 'samba-tool domain provision --use-rfc2307 --realm="$REALM_UPPER" --domain="$NETBIOS_UPPER" --server-role=dc --dns-backend=SAMBA_INTERNAL --adminpass="$SAMBA_ADMIN_PASS" 2>&1 | sed -E "s/(Admin password:[[:space:]]*).*/\1********/"'
+      bash -o pipefail -c 'samba-tool domain provision --use-rfc2307 --realm="$REALM_UPPER" --domain="$NETBIOS_UPPER" --server-role=dc --dns-backend=SAMBA_INTERNAL --adminpass="$SAMBA_ADMIN_PASS" 2>&1 | sed -E "s/(Admin password:[[:space:]]*).*/\1********/"'
+    unset SAMBA_ADMIN_PASS
 
     cp /var/lib/samba/private/krb5.conf /etc/krb5.conf
     ok "/etc/krb5.conf másolva"
@@ -689,11 +742,20 @@ PY
     warn "ntp_signd könyvtár még nem jelent meg"
   fi
 
-  retry 15 2 env SAMBA_ADMIN_PASS="$AD_ADMIN_PASS" REALM_UPPER="$REALM_UPPER" \
-    bash -c 'printf "%s\n" "$SAMBA_ADMIN_PASS" | kinit "Administrator@${REALM_UPPER}" >/dev/null' \
-    || die "kinit sikertelen"
-  ok "Kerberos TGT megvan ($REALM_UPPER)"
+  ensure_kerberos || die "kinit sikertelen"
   assert "samba-tool domain info" bash -c "samba-tool domain info 127.0.0.1 | grep -qi 'Domain'"
+}
+
+# Kerberos jegy (TGT) biztosítása. A 4. fázis után, és minden Kerberos-t
+# használó fázis előtt hívandó, így a --from indítás is működik.
+ensure_kerberos() {
+  if klist >/dev/null 2>&1; then
+    return 0
+  fi
+  # A jelszó exportált környezeti változóként adódik át, nem argumentumként.
+  export AD_ADMIN_PASS REALM_UPPER
+  retry 15 2 bash -c \
+    'printf "%s\n" "$AD_ADMIN_PASS" | kinit "Administrator@${REALM_UPPER}" >/dev/null 2>&1'
 }
 
 # --- 5. Reverse DNS ----------------------------------------------------------
@@ -707,6 +769,7 @@ done_5() {
 phase_5() {
   CURRENT_STEP="5. Reverse DNS"
   local zones ptr_out
+  ensure_kerberos || die "kinit sikertelen (5. fázis)"
   zones=$(samba-tool dns zonelist "$DC_FQDN" -k yes 2>/dev/null || true)
   if contains_str "$zones" "$REV_ZONE"; then
     ok "Reverse zóna már létezik: $REV_ZONE"
@@ -747,6 +810,7 @@ info_7="Ellenőrzi a Samba AD adatbázist, SYSVOL/NETLOGON elérést és a kulcs
 done_7() { return 1; }
 phase_7() {
   CURRENT_STEP="7. Végső ellenőrzés"
+  ensure_kerberos || die "kinit sikertelen (7. fázis)"
   samba-tool dbcheck --cross-ncs >> "$LOG" 2>&1 && ok "samba-tool dbcheck --cross-ncs: OK" || die "dbcheck hibát jelzett"
   samba-tool ntacl sysvolcheck >> "$LOG" 2>&1 && ok "samba-tool ntacl sysvolcheck: OK" || warn "sysvolcheck eltérést jelzett"
 
@@ -760,6 +824,116 @@ phase_7() {
 
   dpkg-query -W -f='  ${Package} ${Version}\n' samba chrony nftables krb5-user 2>/dev/null >> "$LOG" || true
   samba --version 2>/dev/null | sed 's/^/  samba: /' >> "$LOG" || true
+}
+
+# --- 8. Rendszeres mentés (samba-tool domain backup online) ------------------
+title_8="Rendszeres AD-mentés (samba-tool domain backup online, időzítővel)"
+info_8="Napi időzített mentést állít be (systemd timer), törli a megőrzési idő utáni mentéseket, és lefuttat egy azonnali mentést ellenőrzésképpen."
+done_8() {
+  systemctl is-enabled --quiet samba-ad-backup.timer 2>/dev/null &&
+    systemctl is-active --quiet samba-ad-backup.timer
+}
+phase_8() {
+  CURRENT_STEP="8. Mentés"
+  command -v samba-tool >/dev/null || die "samba-tool nem található."
+  [[ $BACKUP_KEEP_DAYS =~ ^[0-9]+$ ]] && (( BACKUP_KEEP_DAYS >= 1 )) \
+    || die "Érvénytelen BACKUP_KEEP_DAYS: $BACKUP_KEEP_DAYS (egész szám, >= 1)"
+
+  mkdir -p "$BACKUP_DIR"
+  chown root:root "$BACKUP_DIR"
+  chmod 700 "$BACKUP_DIR"
+
+  cat > /etc/default/samba-ad-backup <<EOF
+# Generálta: samba_ad_dc_install_interactive.sh
+BACKUP_DIR="${BACKUP_DIR}"
+BACKUP_KEEP_DAYS="${BACKUP_KEEP_DAYS}"
+EOF
+  chmod 600 /etc/default/samba-ad-backup
+
+  cat > /usr/local/sbin/samba-ad-backup.sh <<'SH'
+#!/usr/bin/env bash
+# Samba AD DC online mentés. Generálta: samba_ad_dc_install_interactive.sh
+# Lépések: samba-tool domain backup online -> ideiglenes könyvtár -> tömörítés
+#          ellenőrzése -> SHA-256 összeg -> végleges helyre mozgatás ->
+#          a BACKUP_KEEP_DAYS napnál régebbi mentések törlése.
+set -Eeuo pipefail
+umask 077
+# shellcheck disable=SC1091
+. /etc/default/samba-ad-backup
+
+log() { logger -t samba-ad-backup -- "$*"; printf '%s %s\n' "$(date '+%F %T')" "$*"; }
+
+mkdir -p "$BACKUP_DIR"
+TMP=$(mktemp -d "$BACKUP_DIR/.tmp.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+
+log "Mentés indítása -> $BACKUP_DIR"
+samba-tool domain backup online --targetdir="$TMP" >/dev/null
+
+shopt -s nullglob
+files=("$TMP"/samba-backup-*.tar.bz2)
+if (( ${#files[@]} != 1 )); then
+  log "HIBA: a mentésfájl nem jött létre"
+  exit 1
+fi
+if ! tar -tjf "${files[0]}" >/dev/null; then
+  log "HIBA: a mentés tömörítése sérült"
+  exit 1
+fi
+
+dest="$BACKUP_DIR/$(basename "${files[0]}")"
+if [ -e "$dest" ]; then
+  log "HIBA: a célfájl már létezik: $dest"
+  exit 1
+fi
+mv "${files[0]}" "$dest"
+sha256sum "$dest" > "$dest.sha256"
+chmod 600 "$dest" "$dest.sha256"
+log "Mentés kész: $dest ($(du -h "$dest" | cut -f1))"
+
+while IFS= read -r old; do
+  log "Régi mentés törölve: $old"
+done < <(find "$BACKUP_DIR" -maxdepth 1 -type f \
+           \( -name 'samba-backup-*.tar.bz2' -o -name 'samba-backup-*.tar.bz2.sha256' \) \
+           -mtime +"$BACKUP_KEEP_DAYS" -print -delete)
+SH
+  chmod 755 /usr/local/sbin/samba-ad-backup.sh
+
+  cat > /etc/systemd/system/samba-ad-backup.service <<EOF
+# Generálta: samba_ad_dc_install_interactive.sh
+[Unit]
+Description=Samba AD DC online mentés
+After=samba-ad-dc.service
+Requires=samba-ad-dc.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/samba-ad-backup
+ExecStart=/usr/local/sbin/samba-ad-backup.sh
+Nice=10
+IOSchedulingClass=idle
+EOF
+
+  cat > /etc/systemd/system/samba-ad-backup.timer <<EOF
+# Generálta: samba_ad_dc_install_interactive.sh
+[Unit]
+Description=Napi Samba AD DC mentés
+
+[Timer]
+OnCalendar=${BACKUP_TIMER}
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  run "systemd újratöltése (mentés)" systemctl daemon-reload
+  run "Mentési időzítő engedélyezése" systemctl enable --now samba-ad-backup.timer
+  run "Első mentés futtatása (ellenőrzés)" systemctl start samba-ad-backup.service
+  ls "$BACKUP_DIR"/samba-backup-*.tar.bz2 >/dev/null 2>&1 || die "Az első mentés nem hozott létre fájlt."
+  ok "Mentések: $BACKUP_DIR (megőrzés: ${BACKUP_KEEP_DAYS} nap, időzítés: ${BACKUP_TIMER})"
+  warn "A mentés titkos kulcsokat és jelszóhasheket tartalmaz: tárold titkosítva, a gépen kívül is."
 }
 
 # --- Fázis-megerősítés és összegzés -----------------------------------------
@@ -828,4 +1002,3 @@ main() {
 }
 
 main
-```[cite: 3]
