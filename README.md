@@ -1,6 +1,9 @@
 # samba-ad-dc-installer-interactive
 samba-ad-dc-installer-interactive
 
+sudo apt update
+sudo apt install -y locales language-pack-hu language-pack-kde-hu
+
 LC_ALL=hu_HU.UTF-8 xdg-user-dirs-update --force
 
 ## Linux rendszer és felhasználó lekérdezése
